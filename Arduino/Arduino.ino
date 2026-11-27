@@ -21,7 +21,7 @@ constexpr uint8_t RFID_RST_PIN = D3;
 constexpr uint8_t BUZZER_PIN = D0;
 constexpr uint8_t OLED_SDA_PIN = D2;
 constexpr uint8_t OLED_SCL_PIN = D1;
-constexpr uint8_t OLED_ADDRESS = 0x3C; // Change to 0x3D if required by your display.
+constexpr uint8_t OLED_ADDRESS = 0x3C;  // Change to 0x3D if required by your display.
 // Connect battery+ -> 4.7 kOhm -> A0 -> 1 kOhm -> GND.
 constexpr float BATTERY_DIVIDER_TOP_RESISTOR_OHMS = 4700.0F;
 constexpr float BATTERY_DIVIDER_BOTTOM_RESISTOR_OHMS = 1000.0F;
@@ -29,8 +29,9 @@ constexpr float BATTERY_DIVIDER_BOTTOM_RESISTOR_OHMS = 1000.0F;
 constexpr float ADC_FULL_SCALE_VOLTS = 3.3F;
 constexpr uint8_t BATTERY_SAMPLE_COUNT = 16;
 constexpr float BATTERY_VOLTAGE_POINTS[] = {
-    3.0F, 3.3F, 3.5F, 3.6F, 3.7F, 3.8F, 3.9F, 4.0F, 4.1F, 4.2F};
-constexpr uint8_t BATTERY_PERCENT_POINTS[] = {0, 5, 10, 20, 35, 55, 70, 82, 92, 100};
+  3.0F, 3.3F, 3.5F, 3.6F, 3.7F, 3.8F, 3.9F, 4.0F, 4.1F, 4.2F
+};
+constexpr uint8_t BATTERY_PERCENT_POINTS[] = { 0, 5, 10, 20, 35, 55, 70, 82, 92, 100 };
 
 
 
@@ -38,7 +39,7 @@ constexpr uint32_t WIFI_RETRY_INTERVAL_MS = 15000;
 constexpr uint32_t QUEUE_UPLOAD_INTERVAL_MS = 5000;
 constexpr uint32_t DUPLICATE_SCAN_WINDOW_MS = 5000;
 constexpr uint32_t MESSAGE_DURATION_MS = 3000;
-constexpr uint32_t TIME_ZONE_OFFSET_SECONDS = 19800; // India Standard Time.
+constexpr uint32_t TIME_ZONE_OFFSET_SECONDS = 19800;  // India Standard Time.
 constexpr time_t VALID_EPOCH_THRESHOLD = 1704067200;
 constexpr uint8_t MAX_TRACKED_TEACHERS = 64;
 constexpr uint8_t MAX_STAFF_NAME_LENGTH = 40;
@@ -53,6 +54,15 @@ const char* STATE_BACKUP_PATH = "/attendance-state.bak";
 const char* STAFF_PATH = "/staff.csv";
 const char* STAFF_TEMP_PATH = "/staff.tmp";
 const char* STAFF_BACKUP_PATH = "/staff.bak";
+const char* BACKEND_CONFIG_PATH = "/backend.cfg";
+const char* BACKEND_CONFIG_TEMP_PATH = "/backend.tmp";
+const char* BACKEND_CONFIG_BACKUP_PATH = "/backend.bak";
+constexpr uint8_t MAX_LOCAL_URL_LENGTH = 180;
+
+enum class AttendanceBackend : uint8_t {
+  SUPABASE,
+  FLASK
+};
 
 struct AttendanceState {
   String uid;
@@ -68,15 +78,13 @@ struct StaffRecord {
 
 String wifiSsid;
 String wifiPassword;
-String portalSsid;
-String portalPassword;
-const char* ADMIN_USERNAME = "admin";
-const char* ADMIN_PASSWORD = "password";
 String mdnsHostname;
 String pendingEnrollmentName;
 String enrollmentStatus = "idle";
 String enrollmentStatusMessage;
 String enrollmentStatusUid;
+AttendanceBackend attendanceBackend = AttendanceBackend::SUPABASE;
+String localAttendanceUrl;
 MFRC522 rfid(RFID_SS_PIN, RFID_RST_PIN);
 Adafruit_SSD1306 display(128, 64, &Wire, -1);
 DNSServer dnsServer;
@@ -119,6 +127,15 @@ button.remove{background:#a83232}li{margin:10px 0;word-break:break-word}
 <p id="enrollment" aria-live="polite">Enter a name, start enrollment, then scan their card at the device.</p>
 <ul id="staff"></ul></section>
 <section><h2>Device settings</h2>
+<form id="backend-form">
+<label>Attendance storage
+<select name="backend"><option value="supabase">Supabase</option>
+<option value="local">Local Flask / MySQL</option></select></label>
+<label>Local Flask attendance URL
+<input name="local_url" type="url" maxlength="180" placeholder="http://192.168.1.50:5000/api/attendance"></label>
+<button type="submit">Save storage settings</button></form>
+<p id="backend-message" class="muted" aria-live="polite"></p>
+<p class="muted">For local mode, run Flask on the same Wi-Fi network and enter its full HTTP URL using the computer's LAN IP, not localhost.</p>
 <form method="post" action="/save">
 <label>Wi-Fi network name (SSID)
 <input name="ssid" maxlength="32" required autocomplete="off"></label>
@@ -127,13 +144,19 @@ button.remove{background:#a83232}li{margin:10px 0;word-break:break-word}
 <button type="submit">Save Wi-Fi settings</button></form>
 <p class="muted">If you keep the same network name, leaving the password blank keeps its current password.</p>
 <p class="muted">Staff cards and attendance are stored on the device. Access this page at
-the address shown above while connected to the same Wi-Fi. The admin password is shown on
-the OLED during Wi-Fi setup and printed to the serial monitor.</p>
+the address shown above while connected to the same Wi-Fi. The admin login is printed to
+the serial monitor during Wi-Fi setup.</p>
 </section>
 <script>
 const staffList=document.getElementById('staff');
 const enrollment=document.getElementById('enrollment');
 const device=document.getElementById('device');
+const backendSelect=document.querySelector('select[name="backend"]');
+const localUrlInput=document.querySelector('input[name="local_url"]');
+const backendMessage=document.getElementById('backend-message');
+function updateLocalUrlState(){localUrlInput.required=backendSelect.value==='local';}
+backendSelect.onchange=updateLocalUrlState;
+updateLocalUrlState();
 async function refreshStaff(){
   const response=await fetch('/api/staff');
   if(!response.ok)throw new Error('Could not load staff list.');
@@ -174,10 +197,27 @@ async function refreshStatus(){
   const data=await response.json();
   device.textContent='Wi-Fi: '+data.wifi+' | Staff: '+data.staff+
     ' | Attendance waiting to sync: '+data.pending+
-    ' | Address: http://'+data.host+'.local';
+    ' | Storage: '+data.backend+' | Address: http://'+data.host+'.local';
+  if(!backendSelect.dataset.loaded){
+    backendSelect.value=data.backend;
+    localUrlInput.value=data.local_url;
+    backendSelect.dataset.loaded='true';
+    updateLocalUrlState();
+  }
   const ssid=document.querySelector('input[name="ssid"]');
   if(!ssid.value&&data.ssid)ssid.value=data.ssid;
 }
+document.getElementById('backend-form').onsubmit=async(event)=>{
+  event.preventDefault();
+  const response=await fetch('/api/config/backend',{method:'POST',
+    headers:{'Content-Type':'application/x-www-form-urlencoded'},
+    body:new URLSearchParams(new FormData(event.target))});
+  const data=await response.json();
+  backendMessage.textContent=data.message;
+  if(!response.ok)throw new Error(data.message);
+  backendSelect.dataset.loaded='';
+  await refreshStatus();
+};
 document.getElementById('enroll').onsubmit=async(event)=>{
   event.preventDefault();
   const response=await fetch('/api/enroll',{method:'POST',
@@ -241,16 +281,14 @@ bool loadWiFiCredentials() {
 
   const int ssidLength = file.read();
   const int passwordLength = file.read();
-  if (ssidLength < 1 || ssidLength > 32 || passwordLength < 0 ||
-      passwordLength > 63 || file.size() != static_cast<size_t>(ssidLength + passwordLength + 2)) {
+  if (ssidLength < 1 || ssidLength > 32 || passwordLength < 0 || passwordLength > 63 || file.size() != static_cast<size_t>(ssidLength + passwordLength + 2)) {
     file.close();
     return false;
   }
 
   char ssid[33];
   char password[64];
-  if (file.read(reinterpret_cast<uint8_t*>(ssid), ssidLength) != ssidLength ||
-      file.read(reinterpret_cast<uint8_t*>(password), passwordLength) != passwordLength) {
+  if (file.read(reinterpret_cast<uint8_t*>(ssid), ssidLength) != ssidLength || file.read(reinterpret_cast<uint8_t*>(password), passwordLength) != passwordLength) {
     file.close();
     return false;
   }
@@ -264,8 +302,7 @@ bool loadWiFiCredentials() {
 }
 
 bool saveWiFiCredentials(const String& ssid, const String& password) {
-  if (ssid.length() < 1 || ssid.length() > 32 ||
-      (password.length() > 0 && password.length() < 8) || password.length() > 63) {
+  if (ssid.length() < 1 || ssid.length() > 32 || (password.length() > 0 && password.length() < 8) || password.length() > 63) {
     return false;
   }
 
@@ -278,25 +315,14 @@ bool saveWiFiCredentials(const String& ssid, const String& password) {
   file.write(static_cast<uint8_t>(ssid.length()));
   file.write(static_cast<uint8_t>(password.length()));
   const size_t ssidBytesWritten =
-      file.write(reinterpret_cast<const uint8_t*>(ssid.c_str()), ssid.length());
+    file.write(reinterpret_cast<const uint8_t*>(ssid.c_str()), ssid.length());
   const size_t passwordBytesWritten =
-      file.write(reinterpret_cast<const uint8_t*>(password.c_str()), password.length());
+    file.write(reinterpret_cast<const uint8_t*>(password.c_str()), password.length());
   file.close();
-  return ssidBytesWritten == ssid.length() &&
-         passwordBytesWritten == password.length();
+  return ssidBytesWritten == ssid.length() && passwordBytesWritten == password.length();
 }
 
 bool startConfigPortal() {
-  const String chipId = String(ESP.getChipId(), HEX);
-  String suffix = chipId;
-  suffix.toUpperCase();
-  while (suffix.length() < 6) {
-    suffix = "0" + suffix;
-  }
-
-  portalSsid = "RFID-Setup-" + suffix;
-  portalPassword = "RFID" + suffix;
-
   WiFi.mode(WIFI_AP_STA);
   WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1),
                     IPAddress(255, 255, 255, 0));
@@ -314,14 +340,17 @@ bool startConfigPortal() {
   Serial.println(portalSsid);
   Serial.print(F("Setup password: "));
   Serial.println(portalPassword);
-  Serial.println(F("Admin login: admin / password"));
+  Serial.print(F("Admin login: "));
+  Serial.print(ADMIN_USERNAME);
+  Serial.print(F(" / "));
+  Serial.println(ADMIN_PASSWORD);
   Serial.println(F("Open http://192.168.4.1 if the setup page does not appear."));
   display.clearDisplay();
   display.setTextColor(SSD1306_WHITE);
   drawCenteredText(F("Setup WiFi"), 2, 2);
   drawCenteredText(portalSsid, 24, 1);
   drawCenteredText("AP: " + portalPassword, 38, 1);
-  drawCenteredText(F("Admin: password"), 53, 1);
+  drawCenteredText(F("Admin: see serial"), 53, 1);
   display.display();
 
   return true;
@@ -392,18 +421,16 @@ float readBatteryVoltage() {
   }
 
   const float averageAdc =
-      static_cast<float>(adcTotal) / BATTERY_SAMPLE_COUNT;
+    static_cast<float>(adcTotal) / BATTERY_SAMPLE_COUNT;
   const float adcVoltage = averageAdc * ADC_FULL_SCALE_VOLTS / 1023.0F;
   const float dividerRatio =
-      (BATTERY_DIVIDER_TOP_RESISTOR_OHMS +
-       BATTERY_DIVIDER_BOTTOM_RESISTOR_OHMS) /
-      BATTERY_DIVIDER_BOTTOM_RESISTOR_OHMS;
+    (BATTERY_DIVIDER_TOP_RESISTOR_OHMS + BATTERY_DIVIDER_BOTTOM_RESISTOR_OHMS) / BATTERY_DIVIDER_BOTTOM_RESISTOR_OHMS;
   return adcVoltage * dividerRatio;
 }
 
 uint8_t batteryPercentFromVoltage(float voltage) {
   const size_t pointCount =
-      sizeof(BATTERY_VOLTAGE_POINTS) / sizeof(BATTERY_VOLTAGE_POINTS[0]);
+    sizeof(BATTERY_VOLTAGE_POINTS) / sizeof(BATTERY_VOLTAGE_POINTS[0]);
   if (voltage <= BATTERY_VOLTAGE_POINTS[0]) {
     return BATTERY_PERCENT_POINTS[0];
   }
@@ -414,12 +441,9 @@ uint8_t batteryPercentFromVoltage(float voltage) {
   for (size_t i = 1; i < pointCount; i++) {
     if (voltage <= BATTERY_VOLTAGE_POINTS[i]) {
       const float segment =
-          (voltage - BATTERY_VOLTAGE_POINTS[i - 1]) /
-          (BATTERY_VOLTAGE_POINTS[i] - BATTERY_VOLTAGE_POINTS[i - 1]);
+        (voltage - BATTERY_VOLTAGE_POINTS[i - 1]) / (BATTERY_VOLTAGE_POINTS[i] - BATTERY_VOLTAGE_POINTS[i - 1]);
       const float percent =
-          BATTERY_PERCENT_POINTS[i - 1] +
-          segment * (BATTERY_PERCENT_POINTS[i] -
-                     BATTERY_PERCENT_POINTS[i - 1]);
+        BATTERY_PERCENT_POINTS[i - 1] + segment * (BATTERY_PERCENT_POINTS[i] - BATTERY_PERCENT_POINTS[i - 1]);
       return static_cast<uint8_t>(percent + 0.5F);
     }
   }
@@ -457,8 +481,7 @@ void renderDashboard() {
                      27, 1);
   }
 
-  if (dashboardMessageActive &&
-      static_cast<int32_t>(millis() - dashboardMessageUntil) < 0) {
+  if (dashboardMessageActive && static_cast<int32_t>(millis() - dashboardMessageUntil) < 0) {
     drawCenteredText(truncateText(dashboardTitle, 18), 40, 1);
     drawCenteredText(truncateText(dashboardDetail, 21), 53, 1);
   } else {
@@ -565,8 +588,7 @@ bool validStaffName(String& name) {
 
   for (size_t i = 0; i < name.length(); i++) {
     const char character = name[i];
-    if (character == ',' || character == '\r' || character == '\n' ||
-        static_cast<uint8_t>(character) < 0x20) {
+    if (character == ',' || character == '\r' || character == '\n' || static_cast<uint8_t>(character) < 0x20) {
       return false;
     }
   }
@@ -635,6 +657,85 @@ bool replaceFile(const char* livePath, const char* tempPath, const char* backupP
     Serial.printf("Could not remove backup %s.\n", backupPath);
   }
   return true;
+}
+
+bool validLocalAttendanceUrl(const String& url) {
+  if (!url.startsWith("http://") || url.length() <= 7 ||
+      url.length() > MAX_LOCAL_URL_LENGTH) {
+    return false;
+  }
+  const int pathStart = url.indexOf('/', 7);
+  const String host = pathStart < 0 ? url.substring(7)
+                                    : url.substring(7, pathStart);
+  if (host.length() == 0) {
+    return false;
+  }
+  for (size_t i = 0; i < url.length(); i++) {
+    const uint8_t character = static_cast<uint8_t>(url[i]);
+    if (character <= 0x20 || character == 0x7f) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool saveBackendConfig(AttendanceBackend backend, const String& localUrl) {
+  if (localUrl.length() > MAX_LOCAL_URL_LENGTH ||
+      (localUrl.length() > 0 && !validLocalAttendanceUrl(localUrl)) ||
+      (backend == AttendanceBackend::FLASK &&
+       !validLocalAttendanceUrl(localUrl))) {
+    return false;
+  }
+
+  File file = LittleFS.open(BACKEND_CONFIG_TEMP_PATH, "w");
+  if (!file) {
+    Serial.println(F("Could not open attendance backend settings for writing."));
+    return false;
+  }
+
+  const String mode =
+      backend == AttendanceBackend::FLASK ? F("local\n") : F("supabase\n");
+  const size_t modeBytesWritten = file.print(mode);
+  const size_t urlBytesWritten = file.print(localUrl + "\n");
+  file.flush();
+  file.close();
+  if (modeBytesWritten != mode.length() ||
+      urlBytesWritten != localUrl.length() + 1) {
+    Serial.println(F("Could not write complete attendance backend settings."));
+    LittleFS.remove(BACKEND_CONFIG_TEMP_PATH);
+    return false;
+  }
+
+  return replaceFile(BACKEND_CONFIG_PATH, BACKEND_CONFIG_TEMP_PATH,
+                     BACKEND_CONFIG_BACKUP_PATH);
+}
+
+void loadBackendConfig() {
+  File file = LittleFS.open(BACKEND_CONFIG_PATH, "r");
+  if (!file) {
+    return;
+  }
+
+  String mode = file.readStringUntil('\n');
+  String localUrl = file.readStringUntil('\n');
+  file.close();
+  mode.trim();
+  localUrl.trim();
+
+  if (localUrl.length() > 0 && !validLocalAttendanceUrl(localUrl)) {
+    Serial.println(F("Invalid local attendance URL; using Supabase."));
+    return;
+  }
+  if (mode == "supabase") {
+    attendanceBackend = AttendanceBackend::SUPABASE;
+  } else if (mode == "local" && validLocalAttendanceUrl(localUrl)) {
+    attendanceBackend = AttendanceBackend::FLASK;
+  } else {
+    Serial.println(F("Invalid attendance backend settings; using Supabase."));
+    attendanceBackend = AttendanceBackend::SUPABASE;
+    return;
+  }
+  localAttendanceUrl = localUrl;
 }
 
 void recoverFile(const char* livePath, const char* backupPath) {
@@ -713,8 +814,7 @@ bool saveAttendanceStates() {
 
   bool writeSucceeded = true;
   for (uint8_t i = 0; i < attendanceStateCount; i++) {
-    const String line = attendanceStates[i].uid +
-                        (attendanceStates[i].present ? ",IN\n" : ",OUT\n");
+    const String line = attendanceStates[i].uid + (attendanceStates[i].present ? ",IN\n" : ",OUT\n");
     if (file.print(line) != line.length()) {
       writeSucceeded = false;
       break;
@@ -762,15 +862,16 @@ void loadAttendanceStates() {
 }
 
 bool appendAttendanceEvent(const String& uid, const String& action, time_t eventTime,
-                           const String& staffName) {
+                           const String& staffName, AttendanceBackend backend) {
   File file = LittleFS.open(QUEUE_PATH, "a");
   if (!file) {
     Serial.println(F("Could not open offline attendance queue."));
     return false;
   }
 
-  const String line = uid + "," + action + "," +
-                      String(static_cast<long>(eventTime)) + "," + staffName + "\n";
+  const String backendName =
+      backend == AttendanceBackend::FLASK ? "local" : "supabase";
+  const String line = uid + "," + action + "," + String(static_cast<long>(eventTime)) + "," + staffName + "," + backendName + "\n";
   const size_t written = file.print(line);
   file.flush();
   file.close();
@@ -800,7 +901,8 @@ uint16_t pendingQueueCount() {
 }
 
 bool parseAttendanceEvent(const String& line, String& uid, String& action,
-                          time_t& eventTime, String& staffName) {
+                          time_t& eventTime, String& staffName,
+                          AttendanceBackend& backend) {
   const int firstSeparator = line.indexOf(',');
   const int secondSeparator = line.indexOf(',', firstSeparator + 1);
   if (firstSeparator <= 0 || secondSeparator <= firstSeparator + 1) {
@@ -813,12 +915,27 @@ bool parseAttendanceEvent(const String& line, String& uid, String& action,
     return false;
   }
   const int thirdSeparator = line.indexOf(',', secondSeparator + 1);
+  backend = AttendanceBackend::SUPABASE;
   const String timestamp = thirdSeparator < 0
-                               ? line.substring(secondSeparator + 1)
-                               : line.substring(secondSeparator + 1, thirdSeparator);
+                             ? line.substring(secondSeparator + 1)
+                             : line.substring(secondSeparator + 1, thirdSeparator);
   eventTime = static_cast<time_t>(timestamp.toInt());
-  staffName = thirdSeparator < 0 ? staffNameForUid(uid)
-                                 : line.substring(thirdSeparator + 1);
+  if (thirdSeparator < 0) {
+    staffName = staffNameForUid(uid);
+  } else {
+    const int fourthSeparator = line.indexOf(',', thirdSeparator + 1);
+    staffName = fourthSeparator < 0
+                    ? line.substring(thirdSeparator + 1)
+                    : line.substring(thirdSeparator + 1, fourthSeparator);
+    if (fourthSeparator >= 0) {
+      const String backendName = line.substring(fourthSeparator + 1);
+      if (backendName == "local") {
+        backend = AttendanceBackend::FLASK;
+      } else if (backendName != "supabase") {
+        return false;
+      }
+    }
+  }
   if (staffName.length() == 0) {
     staffName = staffNameForUid(uid);
   }
@@ -838,7 +955,9 @@ void reconcileQueuedAttendanceState() {
     String action;
     String staffName;
     time_t eventTime;
-    if (!parseAttendanceEvent(line, uid, action, eventTime, staffName)) {
+    AttendanceBackend backend;
+    if (!parseAttendanceEvent(line, uid, action, eventTime, staffName,
+                              backend)) {
       Serial.println(F("Skipping invalid queued event while restoring teacher state."));
       continue;
     }
@@ -950,34 +1069,46 @@ bool renameStaffRecord(const String& uid, String name) {
 }
 
 bool uploadAttendance(const String& uid, const String& staffName,
-                     const String& action, time_t eventTime) {
+                      const String& action, time_t eventTime,
+                      AttendanceBackend backend) {
   if (WiFi.status() != WL_CONNECTED) {
     return false;
   }
 
-  // TLS is encrypted, but setInsecure() does not verify the Supabase server certificate.
-  // Configure a trusted CA with BearSSL for production deployments.
+  WiFiClient localClient;
   BearSSL::WiFiClientSecure tlsClient;
-  tlsClient.setInsecure();
-
   HTTPClient http;
-  const String endpoint = String(SUPABASE_URL) + "/rest/v1/attendance";
-  if (!http.begin(tlsClient, endpoint)) {
-    Serial.println(F("Could not start HTTPS request."));
+  const bool isLocal = backend == AttendanceBackend::FLASK;
+  if (isLocal && !validLocalAttendanceUrl(localAttendanceUrl)) {
+    Serial.println(F("Local attendance URL is missing or invalid."));
     return false;
+  }
+  if (isLocal) {
+    if (!http.begin(localClient, localAttendanceUrl)) {
+      Serial.println(F("Could not start local attendance request."));
+      return false;
+    }
+  } else {
+    // TLS is encrypted, but setInsecure() does not verify the Supabase certificate.
+    // Configure a trusted CA with BearSSL for production deployments.
+    tlsClient.setInsecure();
+    const String endpoint = String(SUPABASE_URL) + "/rest/v1/attendance";
+    if (!http.begin(tlsClient, endpoint)) {
+      Serial.println(F("Could not start HTTPS request."));
+      return false;
+    }
   }
 
   http.setTimeout(4000);
   http.addHeader(F("Content-Type"), F("application/json"));
-  http.addHeader(F("apikey"), SUPABASE_ANON_KEY);
-  http.addHeader(F("Authorization"),
-                 String(F("Bearer ")) + SUPABASE_ANON_KEY);
-  http.addHeader(F("Prefer"), F("return=minimal"));
+  if (!isLocal) {
+    http.addHeader(F("apikey"), SUPABASE_ANON_KEY);
+    http.addHeader(F("Authorization"),
+                   String(F("Bearer ")) + SUPABASE_ANON_KEY);
+    http.addHeader(F("Prefer"), F("return=minimal"));
+  }
 
-  String body = String(F("{\"uid\":\"")) + uid +
-                F("\",\"staff_name\":\"") + jsonEscape(staffName) +
-                F("\",\"device_id\":\"") + DEVICE_ID +
-                F("\",\"action\":\"") + action + F("\"");
+  String body = String(F("{\"uid\":\"")) + uid + F("\",\"staff_name\":\"") + jsonEscape(staffName) + F("\",\"device_id\":\"") + DEVICE_ID + F("\",\"action\":\"") + action + F("\"");
   if (eventTime >= VALID_EPOCH_THRESHOLD) {
     struct tm eventLocalTime;
     char timestamp[32];
@@ -989,13 +1120,17 @@ bool uploadAttendance(const String& uid, const String& staffName,
   const int statusCode = http.POST(body);
 
   if (statusCode > 0) {
-    Serial.printf("Supabase HTTP status: %d\n", statusCode);
+    Serial.printf("%s HTTP status: %d\n",
+                  isLocal ? "Local server" : "Supabase", statusCode);
     if (statusCode >= 300) {
-      Serial.println(F("Supabase response body:"));
+      Serial.println(isLocal ? F("Local server response body:")
+                             : F("Supabase response body:"));
       Serial.println(http.getString());
     }
   } else {
-    Serial.printf("Supabase request failed: %s\n", http.errorToString(statusCode).c_str());
+    Serial.printf("%s request failed: %s\n",
+                  isLocal ? "Local server" : "Supabase",
+                  http.errorToString(statusCode).c_str());
   }
   http.end();
   return statusCode >= 200 && statusCode < 300;
@@ -1021,7 +1156,9 @@ bool uploadNextQueuedAttendance() {
   String action;
   String staffName;
   time_t eventTime;
-  if (!parseAttendanceEvent(firstLine, uid, action, eventTime, staffName)) {
+  AttendanceBackend backend;
+  if (!parseAttendanceEvent(firstLine, uid, action, eventTime, staffName,
+                            backend)) {
     Serial.println(F("Invalid attendance queue entry; retaining it for inspection."));
     queueFile.close();
     return false;
@@ -1052,7 +1189,7 @@ bool uploadNextQueuedAttendance() {
     return false;
   }
 
-  if (!uploadAttendance(uid, staffName, action, eventTime)) {
+  if (!uploadAttendance(uid, staffName, action, eventTime, backend)) {
     LittleFS.remove(QUEUE_TEMP_PATH);
     return false;
   }
@@ -1094,9 +1231,7 @@ void serviceNetwork() {
   }
   networkWasConnected = false;
   if (wifiSsid.length() == 0) {
-    if (!portalActive &&
-        (!wifiAttemptStarted ||
-         millis() - lastWifiAttemptAt >= WIFI_RETRY_INTERVAL_MS)) {
+    if (!portalActive && (!wifiAttemptStarted || millis() - lastWifiAttemptAt >= WIFI_RETRY_INTERVAL_MS)) {
       wifiAttemptStarted = true;
       lastWifiAttemptAt = millis();
       startConfigPortal();
@@ -1104,8 +1239,7 @@ void serviceNetwork() {
     return;
   }
 
-  if (!wifiAttemptStarted ||
-      millis() - lastWifiAttemptAt >= WIFI_RETRY_INTERVAL_MS) {
+  if (!wifiAttemptStarted || millis() - lastWifiAttemptAt >= WIFI_RETRY_INTERVAL_MS) {
     if (wifiAttemptStarted && !portalActive) {
       startConfigPortal();
     }
@@ -1168,14 +1302,53 @@ void setupWebServer() {
       return;
     }
     const String wifiState =
-        WiFi.status() == WL_CONNECTED ? "connected" : "offline";
+      WiFi.status() == WL_CONNECTED ? "connected" : "offline";
+    const char* backend =
+        attendanceBackend == AttendanceBackend::FLASK ? "local" : "supabase";
     const String response =
-        String(F("{\"wifi\":\"")) + wifiState +
-        F("\",\"ssid\":\"") + jsonEscape(wifiSsid) +
-        F("\",\"staff\":") + String(staffRecordCount) +
-        F(",\"pending\":") + String(pendingQueueCount()) +
-        F(",\"host\":\"") + jsonEscape(mdnsHostname) + F("\"}");
+      String(F("{\"wifi\":\"")) + wifiState + F("\",\"ssid\":\"") + jsonEscape(wifiSsid) + F("\",\"staff\":") + String(staffRecordCount) + F(",\"pending\":") + String(pendingQueueCount()) + F(",\"host\":\"") + jsonEscape(mdnsHostname) + F("\",\"backend\":\"") + backend + F("\",\"local_url\":\"") + jsonEscape(localAttendanceUrl) + F("\"}");
     webServer.send(200, "application/json", response);
+  });
+
+  webServer.on("/api/config/backend", HTTP_POST, []() {
+    if (!authenticateAdmin()) {
+      return;
+    }
+    if (!webServer.hasArg("backend") || !webServer.hasArg("local_url")) {
+      sendApiError(400, "Storage mode and local URL fields are required.");
+      return;
+    }
+
+    const String selectedBackend = webServer.arg("backend");
+    const String localUrl = webServer.arg("local_url");
+    AttendanceBackend newBackend;
+    if (selectedBackend == "local") {
+      newBackend = AttendanceBackend::FLASK;
+    } else if (selectedBackend == "supabase") {
+      newBackend = AttendanceBackend::SUPABASE;
+    } else {
+      sendApiError(400, "Choose either local or Supabase storage.");
+      return;
+    }
+    if (localUrl.length() > MAX_LOCAL_URL_LENGTH ||
+        (localUrl.length() > 0 && !validLocalAttendanceUrl(localUrl)) ||
+        (newBackend == AttendanceBackend::FLASK &&
+         !validLocalAttendanceUrl(localUrl))) {
+      sendApiError(400, "Enter a valid local HTTP attendance URL.");
+      return;
+    }
+    if (!saveBackendConfig(newBackend, localUrl)) {
+      sendApiError(500, "Could not save storage settings.");
+      return;
+    }
+
+    attendanceBackend = newBackend;
+    localAttendanceUrl = localUrl;
+    setDashboardMessage("Storage mode saved",
+                        newBackend == AttendanceBackend::FLASK ? "Local Flask"
+                                                              : "Supabase");
+    webServer.send(200, "application/json",
+                   "{\"message\":\"Storage settings saved.\"}");
   });
 
   webServer.on("/api/staff", HTTP_GET, []() {
@@ -1187,8 +1360,7 @@ void setupWebServer() {
       if (i > 0) {
         response += ',';
       }
-      response += String(F("{\"uid\":\"")) + jsonEscape(staffRecords[i].uid) +
-                  F("\",\"name\":\"") + jsonEscape(staffRecords[i].name) + F("\"}");
+      response += String(F("{\"uid\":\"")) + jsonEscape(staffRecords[i].uid) + F("\",\"name\":\"") + jsonEscape(staffRecords[i].name) + F("\"}");
     }
     response += ']';
     webServer.send(200, "application/json", response);
@@ -1221,8 +1393,7 @@ void setupWebServer() {
     setEnrollmentStatus("waiting", "Scan a card for " + name + ".");
     setDashboardMessage("Enroll card now", name);
     webServer.send(202, "application/json",
-                   String(F("{\"message\":\"")) +
-                       jsonEscape(enrollmentStatusMessage) + F("\"}"));
+                   String(F("{\"message\":\"")) + jsonEscape(enrollmentStatusMessage) + F("\"}"));
   });
 
   webServer.on("/api/enroll/status", HTTP_GET, []() {
@@ -1230,9 +1401,7 @@ void setupWebServer() {
       return;
     }
     const String response =
-        String(F("{\"state\":\"")) + jsonEscape(enrollmentStatus) +
-        F("\",\"message\":\"") + jsonEscape(enrollmentStatusMessage) +
-        F("\",\"uid\":\"") + jsonEscape(enrollmentStatusUid) + F("\"}");
+      String(F("{\"state\":\"")) + jsonEscape(enrollmentStatus) + F("\",\"message\":\"") + jsonEscape(enrollmentStatusMessage) + F("\",\"uid\":\"") + jsonEscape(enrollmentStatusUid) + F("\"}");
     webServer.send(200, "application/json", response);
   });
 
@@ -1294,12 +1463,6 @@ void setupWebServer() {
 }
 
 void initializeDeviceIdentity() {
-  String suffix = String(ESP.getChipId(), HEX);
-  suffix.toUpperCase();
-  while (suffix.length() < 6) {
-    suffix = "0" + suffix;
-  }
-  portalPassword = "RFID" + suffix;
   mdnsHostname = MDNS_HOSTNAME;
 }
 
@@ -1332,8 +1495,10 @@ void setup() {
   recoverFile(QUEUE_PATH, QUEUE_BACKUP_PATH);
   recoverFile(STATE_PATH, STATE_BACKUP_PATH);
   recoverFile(STAFF_PATH, STAFF_BACKUP_PATH);
+  recoverFile(BACKEND_CONFIG_PATH, BACKEND_CONFIG_BACKUP_PATH);
   loadStaffDirectory();
   loadAttendanceStates();
+  loadBackendConfig();
   reconcileQueuedAttendanceState();
 
   SPI.begin();
@@ -1346,7 +1511,10 @@ void setup() {
     setDashboardMessage("RC522 not found", "Check SPI wiring");
   }
 
-  Serial.println(F("Admin login: admin / password"));
+  Serial.print(F("Admin login: "));
+  Serial.print(ADMIN_USERNAME);
+  Serial.print(F(" / "));
+  Serial.println(ADMIN_PASSWORD);
   Serial.print(F("Device settings host: http://"));
   Serial.print(mdnsHostname);
   Serial.println(F(".local/ (available after Wi-Fi connects)"));
@@ -1392,18 +1560,17 @@ void loop() {
           Serial.println(F("Teacher state limit reached; attendance not recorded."));
           setDashboardMessage("Storage limit", "Teacher list full");
           playErrorSound();
-        } else if (attendanceStates[stateIndex].hasScanned &&
-                   scanTime - attendanceStates[stateIndex].lastScanAt <
-                       DUPLICATE_SCAN_WINDOW_MS) {
+        } else if (attendanceStates[stateIndex].hasScanned && scanTime - attendanceStates[stateIndex].lastScanAt < DUPLICATE_SCAN_WINDOW_MS) {
           Serial.println(F("Ignoring repeated read inside the 5-second duplicate window."));
         } else {
           const String action =
-              attendanceStates[stateIndex].present ? "OUT" : "IN";
+            attendanceStates[stateIndex].present ? "OUT" : "IN";
           const String staffName = staffRecords[staffIndex].name;
           const time_t currentTime = time(nullptr);
           const time_t eventTime =
-              currentTime >= VALID_EPOCH_THRESHOLD ? currentTime : 0;
-          if (!appendAttendanceEvent(uid, action, eventTime, staffName)) {
+            currentTime >= VALID_EPOCH_THRESHOLD ? currentTime : 0;
+          if (!appendAttendanceEvent(uid, action, eventTime, staffName,
+                                     attendanceBackend)) {
             setDashboardMessage("Attendance error", "Could not save");
             playErrorSound();
           } else {

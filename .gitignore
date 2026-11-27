@@ -2,3 +2,8 @@ Arduino/secrets.h
 app/Attendence/android/
 kicad/kicad-backups/
 kicad/.history
+app/flask/attendance.db
+app/flask/attendance.db-shm
+app/flask/attendance.db-wal
+kicad/.history
+kicad/TP4056.pretty

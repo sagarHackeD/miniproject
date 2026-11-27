@@ -687,10 +687,6 @@
 			(embedded_fonts no)
 		)
 	)
-	(no_connect
-		(at 143.51 95.25)
-		(uuid "8249b5d1-a339-455d-84c2-90381cd7f68f")
-	)
 	(wire
 		(pts
 			(xy 137.16 87.63) (xy 143.51 87.63)
@@ -720,6 +716,16 @@
 			(type default)
 		)
 		(uuid "3eaed557-bf81-49b0-bd18-84846f0e80bb")
+	)
+	(wire
+		(pts
+			(xy 137.16 95.25) (xy 143.51 95.25)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "82b83c56-a68a-4d07-bf5f-2aa018ccf2a4")
 	)
 	(wire
 		(pts
@@ -763,7 +769,7 @@
 	)
 	(hierarchical_label "RC_MOSI"
 		(shape input)
-		(at 137.16 92.71 180)
+		(at 137.16 90.17 180)
 		(effects
 			(font
 				(size 1.27 1.27)
@@ -772,9 +778,20 @@
 		)
 		(uuid "53e3c9d1-df29-4531-a4a3-a042f0edf050")
 	)
+	(hierarchical_label "RC_IRQ"
+		(shape input)
+		(at 137.16 95.25 180)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify right)
+		)
+		(uuid "5f4a3e2c-2a45-43f0-a47b-3c657b9b9e48")
+	)
 	(hierarchical_label "RC_MISO"
 		(shape input)
-		(at 137.16 90.17 180)
+		(at 137.16 92.71 180)
 		(effects
 			(font
 				(size 1.27 1.27)
