@@ -7,3 +7,5 @@ app/flask/attendance.db-shm
 app/flask/attendance.db-wal
 kicad/.history
 kicad/TP4056.pretty
+app/php/.htaccess
+app/php/config.php
