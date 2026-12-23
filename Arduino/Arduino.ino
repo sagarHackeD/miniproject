@@ -2,6 +2,7 @@
 #include <WiFiClientSecureBearSSL.h>
 #include <ESP8266HTTPClient.h>
 #include <ESP8266WebServer.h>
+#include <WebSocketsServer.h>
 #include <DNSServer.h>
 #include <LittleFS.h>
 #include <user_interface.h>
@@ -11,6 +12,7 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <ESP8266mDNS.h>
+#include <string.h>
 #include <time.h>
 
 #include "secrets.h"
@@ -39,10 +41,17 @@ constexpr uint32_t WIFI_RETRY_INTERVAL_MS = 15000;
 constexpr uint32_t QUEUE_UPLOAD_INTERVAL_MS = 5000;
 constexpr uint32_t DUPLICATE_SCAN_WINDOW_MS = 5000;
 constexpr uint32_t MESSAGE_DURATION_MS = 3000;
+constexpr uint32_t SNAKE_STEP_INTERVAL_MS = 220;
 constexpr uint32_t TIME_ZONE_OFFSET_SECONDS = 19800;  // India Standard Time.
 constexpr time_t VALID_EPOCH_THRESHOLD = 1704067200;
 constexpr uint8_t MAX_TRACKED_TEACHERS = 64;
 constexpr uint8_t MAX_STAFF_NAME_LENGTH = 40;
+constexpr uint8_t SNAKE_GRID_WIDTH = 20;
+constexpr uint8_t SNAKE_GRID_HEIGHT = 8;
+constexpr uint8_t SNAKE_CELL_SIZE = 6;
+constexpr uint8_t SNAKE_BOARD_X = 4;
+constexpr uint8_t SNAKE_BOARD_Y = 14;
+constexpr uint16_t SNAKE_MAX_CELLS = SNAKE_GRID_WIDTH * SNAKE_GRID_HEIGHT;
 const char* MDNS_HOSTNAME = "attendence";
 
 const char* QUEUE_PATH = "/attendance-queue.csv";
@@ -76,6 +85,11 @@ struct StaffRecord {
   String name;
 };
 
+struct SnakeCell {
+  uint8_t x;
+  uint8_t y;
+};
+
 String wifiSsid;
 String wifiPassword;
 String mdnsHostname;
@@ -89,8 +103,17 @@ MFRC522 rfid(RFID_SS_PIN, RFID_RST_PIN);
 Adafruit_SSD1306 display(128, 64, &Wire, -1);
 DNSServer dnsServer;
 ESP8266WebServer webServer(80);
+WebSocketsServer gameWebSocket(81);
 AttendanceState attendanceStates[MAX_TRACKED_TEACHERS];
 StaffRecord staffRecords[MAX_TRACKED_TEACHERS];
+SnakeCell snakeBody[SNAKE_MAX_CELLS];
+SnakeCell snakeFood = { 0, 0 };
+uint16_t snakeLength = 0;
+uint16_t snakeScore = 0;
+int8_t snakeDirectionX = 1;
+int8_t snakeDirectionY = 0;
+int8_t nextSnakeDirectionX = 1;
+int8_t nextSnakeDirectionY = 0;
 uint8_t attendanceStateCount = 0;
 uint8_t staffRecordCount = 0;
 String dashboardTitle;
@@ -105,6 +128,10 @@ bool networkWasConnected = false;
 bool dashboardMessageActive = false;
 bool mdnsActive = false;
 bool enrollmentPending = false;
+bool snakeGameActive = false;
+bool snakeGameOver = false;
+bool snakeDirectionChanged = false;
+uint32_t lastSnakeStepAt = 0;
 
 const char CONFIG_PAGE[] PROGMEM = R"HTML(
 <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -117,6 +144,9 @@ input{width:100%;border:1px solid #aeb8ca;border-radius:6px}
 button{cursor:pointer;border:0;border-radius:6px;background:#2458c6;color:white}
 button.remove{background:#a83232}li{margin:10px 0;word-break:break-word}
 .muted{color:#58657a}#enrollment{font-weight:600;min-height:1.5em}
+.game-pad{display:grid;grid-template-columns:repeat(3,68px);gap:8px;justify-content:center;margin:14px 0}
+.game-pad button{height:60px;font-size:24px;touch-action:manipulation}
+.game-actions{display:flex;gap:8px;flex-wrap:wrap}
 </style></head><body>
 <h1>RFID Attendance Device</h1><p id="device" class="muted">Loading device status...</p>
 <section><h2>Staff cards</h2>
@@ -150,6 +180,19 @@ button.remove{background:#a83232}li{margin:10px 0;word-break:break-word}
 the address shown above while connected to the same Wi-Fi. The admin login is printed to
 the serial monitor during Wi-Fi setup.</p>
 </section>
+<section><h2>Exhibition game: Snake</h2>
+<p id="game-status" class="muted" aria-live="polite">Connecting to game controls…</p>
+<div class="game-actions">
+<button id="game-start" type="button">Start / restart</button>
+<button id="game-stop" class="remove" type="button">Exit game</button></div>
+<div class="game-pad" aria-label="Snake direction controls">
+<span></span><button type="button" data-game-direction="U" aria-label="Up">▲</button><span></span>
+<button type="button" data-game-direction="L" aria-label="Left">◀</button>
+<button type="button" data-game-direction="D" aria-label="Down">▼</button>
+<button type="button" data-game-direction="R" aria-label="Right">▶</button>
+</div>
+<p class="muted">Use the arrows on your phone. The OLED shows the board and score.</p>
+</section>
 <script>
 const staffList=document.getElementById('staff');
 const enrollment=document.getElementById('enrollment');
@@ -160,6 +203,8 @@ const backendMessage=document.getElementById('backend-message');
 const pendingCount=document.getElementById('pending-count');
 const clearPendingButton=document.getElementById('clear-pending');
 const pendingMessage=document.getElementById('pending-message');
+const gameStatus=document.getElementById('game-status');
+let gameSocket;
 let pendingUploadCount=0;
 function updateLocalUrlState(){localUrlInput.required=backendSelect.value==='local';}
 backendSelect.onchange=updateLocalUrlState;
@@ -249,6 +294,26 @@ clearPendingButton.onclick=async()=>{
     clearPendingButton.disabled=pendingUploadCount===0;
   }
 };
+function connectGameSocket(){
+  gameSocket=new WebSocket('ws://'+location.hostname+':81/');
+  gameSocket.onopen=()=>{gameStatus.textContent='Connected. Press Start / restart to play.';};
+  gameSocket.onmessage=(event)=>{gameStatus.textContent=event.data;};
+  gameSocket.onclose=()=>{
+    gameStatus.textContent='Game controls disconnected. Reconnecting…';
+    setTimeout(connectGameSocket,1500);
+  };
+  gameSocket.onerror=()=>{gameStatus.textContent='Could not connect to game controls.';};
+}
+function sendGameCommand(command){
+  if(gameSocket&&gameSocket.readyState===WebSocket.OPEN)gameSocket.send(command);
+  else gameStatus.textContent='Waiting for the game connection…';
+}
+document.getElementById('game-start').onclick=()=>sendGameCommand('START');
+document.getElementById('game-stop').onclick=()=>sendGameCommand('STOP');
+document.querySelectorAll('[data-game-direction]').forEach((button)=>{
+  button.onclick=()=>sendGameCommand(button.dataset.gameDirection);
+});
+connectGameSocket();
 document.getElementById('enroll').onsubmit=async(event)=>{
   event.preventDefault();
   const response=await fetch('/api/enroll',{method:'POST',
@@ -538,6 +603,187 @@ void renderDashboard() {
   display.display();
 }
 
+bool snakeCellOccupied(uint8_t x, uint8_t y) {
+  for (uint16_t i = 0; i < snakeLength; i++) {
+    if (snakeBody[i].x == x && snakeBody[i].y == y) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool placeSnakeFood() {
+  const uint16_t start = random(SNAKE_MAX_CELLS);
+  for (uint16_t offset = 0; offset < SNAKE_MAX_CELLS; offset++) {
+    const uint16_t cell = (start + offset) % SNAKE_MAX_CELLS;
+    const uint8_t x = cell % SNAKE_GRID_WIDTH;
+    const uint8_t y = cell / SNAKE_GRID_WIDTH;
+    if (!snakeCellOccupied(x, y)) {
+      snakeFood = { x, y };
+      return true;
+    }
+  }
+  return false;
+}
+
+void renderSnakeGame() {
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setTextWrap(false);
+  display.setCursor(0, 0);
+  display.print(F("SNAKE"));
+  display.setCursor(76, 0);
+  display.print(F("SCORE "));
+  display.print(snakeScore);
+
+  display.drawRect(SNAKE_BOARD_X - 1, SNAKE_BOARD_Y - 1,
+                   SNAKE_GRID_WIDTH * SNAKE_CELL_SIZE + 2,
+                   SNAKE_GRID_HEIGHT * SNAKE_CELL_SIZE + 2,
+                   SSD1306_WHITE);
+  for (uint16_t i = 0; i < snakeLength; i++) {
+    const int16_t x = SNAKE_BOARD_X + snakeBody[i].x * SNAKE_CELL_SIZE;
+    const int16_t y = SNAKE_BOARD_Y + snakeBody[i].y * SNAKE_CELL_SIZE;
+    display.fillRect(x + 1, y + 1, SNAKE_CELL_SIZE - 2,
+                     SNAKE_CELL_SIZE - 2, SSD1306_WHITE);
+  }
+  const int16_t foodX =
+      SNAKE_BOARD_X + snakeFood.x * SNAKE_CELL_SIZE + SNAKE_CELL_SIZE / 2;
+  const int16_t foodY =
+      SNAKE_BOARD_Y + snakeFood.y * SNAKE_CELL_SIZE + SNAKE_CELL_SIZE / 2;
+  display.fillCircle(foodX, foodY, 2, SSD1306_WHITE);
+
+  if (snakeGameOver) {
+    display.fillRect(25, 28, 78, 12, SSD1306_WHITE);
+    display.setTextColor(SSD1306_BLACK);
+    display.setCursor(37, 30);
+    display.print(F("GAME OVER"));
+  }
+  display.display();
+}
+
+void startSnakeGame() {
+  snakeGameActive = true;
+  snakeGameOver = false;
+  snakeDirectionChanged = false;
+  snakeLength = 3;
+  snakeScore = 0;
+  snakeBody[0] = { SNAKE_GRID_WIDTH / 2, SNAKE_GRID_HEIGHT / 2 };
+  snakeBody[1] = { static_cast<uint8_t>(SNAKE_GRID_WIDTH / 2 - 1),
+                   SNAKE_GRID_HEIGHT / 2 };
+  snakeBody[2] = { static_cast<uint8_t>(SNAKE_GRID_WIDTH / 2 - 2),
+                   SNAKE_GRID_HEIGHT / 2 };
+  snakeDirectionX = 1;
+  snakeDirectionY = 0;
+  nextSnakeDirectionX = 1;
+  nextSnakeDirectionY = 0;
+  lastSnakeStepAt = millis();
+  if (!placeSnakeFood()) {
+    snakeGameOver = true;
+  }
+  renderSnakeGame();
+}
+
+void setSnakeDirection(int8_t directionX, int8_t directionY) {
+  if (!snakeGameActive || snakeGameOver || snakeDirectionChanged ||
+      (directionX == -snakeDirectionX && directionY == -snakeDirectionY)) {
+    return;
+  }
+  nextSnakeDirectionX = directionX;
+  nextSnakeDirectionY = directionY;
+  snakeDirectionChanged = true;
+}
+
+void endSnakeGame(bool won) {
+  snakeGameOver = true;
+  char message[32];
+  snprintf(message, sizeof(message), "%s SCORE %u",
+           won ? "YOU WIN!" : "GAME OVER",
+           static_cast<unsigned int>(snakeScore));
+  gameWebSocket.broadcastTXT(message);
+}
+
+void updateSnakeGame() {
+  if (!snakeGameActive || snakeGameOver ||
+      millis() - lastSnakeStepAt < SNAKE_STEP_INTERVAL_MS) {
+    return;
+  }
+  lastSnakeStepAt = millis();
+  snakeDirectionX = nextSnakeDirectionX;
+  snakeDirectionY = nextSnakeDirectionY;
+  snakeDirectionChanged = false;
+
+  const int16_t nextX = snakeBody[0].x + snakeDirectionX;
+  const int16_t nextY = snakeBody[0].y + snakeDirectionY;
+  if (nextX < 0 || nextX >= SNAKE_GRID_WIDTH ||
+      nextY < 0 || nextY >= SNAKE_GRID_HEIGHT) {
+    endSnakeGame(false);
+    return;
+  }
+
+  const bool eating = nextX == snakeFood.x && nextY == snakeFood.y;
+  uint16_t collisionLimit = snakeLength;
+  if (!eating) {
+    collisionLimit--;
+  }
+  for (uint16_t i = 0; i < collisionLimit; i++) {
+    if (snakeBody[i].x == nextX && snakeBody[i].y == nextY) {
+      endSnakeGame(false);
+      return;
+    }
+  }
+
+  if (eating && snakeLength < SNAKE_MAX_CELLS) {
+    snakeLength++;
+    snakeScore++;
+  }
+  for (uint16_t i = snakeLength - 1; i > 0; i--) {
+    snakeBody[i] = snakeBody[i - 1];
+  }
+  snakeBody[0] = { static_cast<uint8_t>(nextX),
+                   static_cast<uint8_t>(nextY) };
+  if (eating && !placeSnakeFood()) {
+    endSnakeGame(true);
+  }
+}
+
+void gameWebSocketEvent(uint8_t client, WStype_t type, uint8_t* payload,
+                        size_t length) {
+  if (type == WStype_CONNECTED) {
+    gameWebSocket.sendTXT(client, "Connected. Press Start to play.");
+    return;
+  }
+  if (type == WStype_DISCONNECTED) {
+    if (snakeGameActive) {
+      snakeGameActive = false;
+      snakeGameOver = false;
+      renderDashboard();
+    }
+    return;
+  }
+  if (type != WStype_TEXT || length > 5) {
+    return;
+  }
+
+  if (length == 5 && memcmp(payload, "START", 5) == 0) {
+    startSnakeGame();
+    gameWebSocket.sendTXT(client, "Snake started. Use the arrows!");
+  } else if (length == 4 && memcmp(payload, "STOP", 4) == 0) {
+    snakeGameActive = false;
+    snakeGameOver = false;
+    renderDashboard();
+    gameWebSocket.sendTXT(client, "Game stopped. Attendance scanner ready.");
+  } else if (length == 1) {
+    switch (payload[0]) {
+      case 'U': setSnakeDirection(0, -1); break;
+      case 'D': setSnakeDirection(0, 1); break;
+      case 'L': setSnakeDirection(-1, 0); break;
+      case 'R': setSnakeDirection(1, 0); break;
+      default: break;
+    }
+  }
+}
+
 void beginWiFiConnection() {
   if (wifiSsid.length() == 0) {
     return;
@@ -555,6 +801,7 @@ void serviceWebServer() {
     dnsServer.processNextRequest();
   }
   webServer.handleClient();
+  gameWebSocket.loop();
   if (mdnsActive) {
     MDNS.update();
   }
@@ -1265,7 +1512,8 @@ void serviceNetwork() {
       setDashboardMessage("WiFi connected", "Syncing clock");
     }
 
-    if (millis() - lastQueueUploadAt >= QUEUE_UPLOAD_INTERVAL_MS) {
+    if (!snakeGameActive &&
+        millis() - lastQueueUploadAt >= QUEUE_UPLOAD_INTERVAL_MS) {
       lastQueueUploadAt = millis();
       uploadNextQueuedAttendance();
     }
@@ -1535,6 +1783,8 @@ void setupWebServer() {
     }
   });
   webServer.begin();
+  gameWebSocket.begin();
+  gameWebSocket.onEvent(gameWebSocketEvent);
 }
 
 void initializeDeviceIdentity() {
@@ -1543,6 +1793,7 @@ void initializeDeviceIdentity() {
 
 void setup() {
   Serial.begin(115200);
+  randomSeed(ESP.getChipId() ^ micros());
   pinMode(BUZZER_PIN, OUTPUT);
   digitalWrite(BUZZER_PIN, LOW);
   WiFi.persistent(false);
@@ -1610,12 +1861,19 @@ void loop() {
   serviceWebServer();
   serviceNetwork();
 
-  if (millis() - lastDashboardUpdateAt >= 1000) {
+  if (snakeGameActive) {
+    updateSnakeGame();
+    if (millis() - lastDashboardUpdateAt >= SNAKE_STEP_INTERVAL_MS) {
+      lastDashboardUpdateAt = millis();
+      renderSnakeGame();
+    }
+  } else if (millis() - lastDashboardUpdateAt >= 1000) {
     lastDashboardUpdateAt = millis();
     renderDashboard();
   }
 
-  if (rfid.PICC_IsNewCardPresent() && rfid.PICC_ReadCardSerial()) {
+  if (!snakeGameActive && rfid.PICC_IsNewCardPresent() &&
+      rfid.PICC_ReadCardSerial()) {
     const String uid = readUid();
     Serial.print(F("Card UID: "));
     Serial.println(uid);

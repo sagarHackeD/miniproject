@@ -1,10 +1,12 @@
 import { flushPromises, mount } from '@vue/test-utils';
+import { strFromU8, unzipSync } from 'fflate';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import HomePage from '@/views/HomePage.vue';
 
 describe('HomePage.vue', () => {
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
   });
@@ -105,6 +107,36 @@ describe('HomePage.vue', () => {
     await wrapper.get('input[type="search"]').setValue('reader-2');
     expect(wrapper.find('.attendance-panel tbody').text()).toContain('Avery Kim');
     expect(wrapper.find('.attendance-panel tbody').text()).not.toContain('Jordan Lee');
+
+    const downloads: Blob[] = [];
+    vi.stubGlobal('URL', {
+      createObjectURL: (file: Blob) => {
+        downloads.push(file);
+        return 'blob:attendance-export';
+      },
+      revokeObjectURL: vi.fn(),
+    });
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    await wrapper.get('.export-actions button:nth-child(1)').trigger('click');
+    await flushPromises();
+    const csvText = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsText(downloads[0]);
+    });
+    expect(csvText).toContain('Avery Kim');
+    expect(csvText).not.toContain('Jordan Lee');
+
+    await wrapper.get('.export-actions button:nth-child(2)').trigger('click');
+    await flushPromises();
+
+    expect(downloads).toHaveLength(2);
+    const workbookFiles = unzipSync(new Uint8Array(await downloads[1].arrayBuffer()));
+    const worksheet = strFromU8(workbookFiles['xl/worksheets/sheet1.xml']);
+    expect(worksheet).toContain('Avery Kim');
+    expect(worksheet).not.toContain('Jordan Lee');
 
     wrapper.unmount();
   });

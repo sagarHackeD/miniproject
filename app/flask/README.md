@@ -1,8 +1,9 @@
-# Local Flask attendance API
+# Flask attendance API
 
-This server accepts attendance scans from the ESP8266 and stores them in a local
-SQLite database. The default database is `attendance.db` beside `app.py`; set
-`ATTENDANCE_DATABASE` to use another path.
+This server accepts attendance scans from the ESP8266. By default, it stores
+records in a local SQLite database. Set `SUPABASE_DB_URL` to use a Supabase
+Postgres database instead; when configured, the Flask dashboard and RFID API use
+the same `public.attendance` table as the Vue app.
 
 ## Run
 
@@ -24,6 +25,30 @@ http://192.168.1.50:5000/api/attendance
 
 Select **Local Flask** in the RFID device's storage settings. Do not expose this
 unauthenticated local server directly to the public internet.
+
+## Supabase
+
+1. In the Supabase SQL Editor, run `app/supabase-attendance.sql` from the
+   repository root. This creates the attendance table and dashboard RPC used by
+   the Vue app.
+2. Copy the database connection URI from **Project Settings → Database**. Set
+   it as the server-only `SUPABASE_DB_URL` environment variable. Use a secure
+   database password and keep this URI out of source control and browser code.
+   The Flask server uses the database connection directly; it does not need the
+   Supabase anon key or service-role key.
+3. Install dependencies and start Flask as usual. On startup, Flask creates the
+   attendance table and indexes if they do not already exist. Existing
+   attendance rows remain in place.
+
+For PowerShell, set the variable in the same terminal before starting Flask:
+
+```powershell
+$env:SUPABASE_DB_URL = "postgresql://postgres:<database-password>@<database-host>:5432/postgres?sslmode=require"
+python app.py
+```
+
+Omit `SUPABASE_DB_URL` to continue using local SQLite. The optional
+`ATTENDANCE_DATABASE` variable still selects a different SQLite file.
 
 ## API
 

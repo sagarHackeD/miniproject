@@ -152,6 +152,12 @@
                 <span class="sr-only">Search attendance records</span>
                 <input v-model="searchTerm" type="search" placeholder="Search staff, UID or device" />
               </label>
+              <div class="export-actions" aria-label="Export visible attendance records">
+                <button type="button" :disabled="filteredEntries.length === 0" @click="exportCsv">CSV</button>
+                <button type="button" :disabled="filteredEntries.length === 0" @click="exportExcel">Excel</button>
+                <button type="button" :disabled="filteredEntries.length === 0" @click="exportPdf">PDF</button>
+              </div>
+              <span v-if="exportErrorMessage" class="export-error" role="alert">{{ exportErrorMessage }}</span>
             </div>
           </div>
 
@@ -217,7 +223,6 @@ import {
   IonToolbar,
   type RefresherCustomEvent,
 } from '@ionic/vue';
-
 import { getAttendanceDashboard, type AttendanceDashboard, type AttendanceRecord } from '@/services/attendance';
 
 type Period = 'today' | 'all';
@@ -230,6 +235,7 @@ const entries = ref<AttendanceRecord[]>([]);
 const analytics = ref<AttendanceDashboard | null>(null);
 const isLoading = ref(false);
 const errorMessage = ref('');
+const exportErrorMessage = ref('');
 const searchTerm = ref('');
 const selectedPeriod = ref<Period>('today');
 const startDate = ref(formatDateInput(rangeStart));
@@ -260,6 +266,8 @@ const filteredEntries = computed(() => {
     return matchesPeriod && matchesSearch;
   });
 });
+
+const exportHeaders = ['Staff member', 'RFID UID', 'Device', 'Action', 'Time'];
 
 async function loadAttendance(): Promise<void> {
   if (isLoading.value || !isDateRangeValid.value) return;
@@ -320,25 +328,183 @@ function getBarHeight(scans: number): string {
   return scans === 0 ? '0%' : `${Math.max(4, (scans / maxDailyScans.value) * 100)}%`;
 }
 
+function getExportRows(): string[][] {
+  return filteredEntries.value.map((entry) => [
+    entry.staff_name,
+    entry.uid,
+    entry.device_id,
+    entry.action,
+    formatTimestamp(entry.timestamp),
+  ]);
+}
+
+function exportCsv(): void {
+  try {
+    const rows = [exportHeaders, ...getExportRows()];
+    const csv = rows.map((row) => row.map(escapeCsvValue).join(',')).join('\r\n');
+    downloadFile(new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8' }), 'csv');
+    exportErrorMessage.value = '';
+  } catch (error) {
+    showExportError(error, 'CSV');
+  }
+}
+
+async function exportExcel(): Promise<void> {
+  try {
+    const { strToU8, zipSync } = await import('fflate');
+    const rows = [exportHeaders, ...getExportRows().map((row) => row.map(escapeSpreadsheetValue))];
+    const files = {
+      '[Content_Types].xml': strToU8(
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+          '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+          '<Default Extension="xml" ContentType="application/xml"/>' +
+          '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+          '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' +
+          '</Types>',
+      ),
+      '_rels/.rels': strToU8(
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+          '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+          '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
+          '</Relationships>',
+      ),
+      'xl/workbook.xml': strToU8(
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+          '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ' +
+          'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+          '<sheets><sheet name="Attendance" sheetId="1" r:id="rId1"/></sheets></workbook>',
+      ),
+      'xl/_rels/workbook.xml.rels': strToU8(
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+          '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+          '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
+          '</Relationships>',
+      ),
+      'xl/worksheets/sheet1.xml': strToU8(createWorksheetXml(rows)),
+    };
+    const file = new Blob([zipSync(files)], {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
+    downloadFile(file, 'xlsx');
+    exportErrorMessage.value = '';
+  } catch (error) {
+    showExportError(error, 'Excel');
+  }
+}
+
+async function exportPdf(): Promise<void> {
+  try {
+    const [jspdf, tablePlugin] = await Promise.all([import('jspdf'), import('jspdf-autotable')]);
+    const document = new jspdf.jsPDF({ orientation: 'landscape' });
+    document.setFontSize(16);
+    document.text('Attendance activity', 14, 15);
+    tablePlugin.default(document, {
+      head: [exportHeaders],
+      body: getExportRows(),
+      startY: 22,
+      headStyles: { fillColor: [0, 90, 255] },
+      styles: { fontSize: 9 },
+    });
+    document.save(getExportFilename('pdf'));
+    exportErrorMessage.value = '';
+  } catch (error) {
+    showExportError(error, 'PDF');
+  }
+}
+
+function escapeCsvValue(value: string): string {
+  const safeValue = escapeSpreadsheetValue(value);
+  return `"${safeValue.replaceAll('"', '""')}"`;
+}
+
+function escapeSpreadsheetValue(value: string): string {
+  return /^[\t\r ]*[=+\-@]/.test(value) ? `'${value}` : value;
+}
+
+function createWorksheetXml(rows: string[][]): string {
+  const sheetRows = rows
+    .map(
+      (row, rowIndex) =>
+        `<row r="${rowIndex + 1}">${row
+          .map(
+            (value, columnIndex) =>
+              `<c r="${String.fromCharCode(65 + columnIndex)}${rowIndex + 1}" t="inlineStr"><is><t xml:space="preserve">${escapeXml(value)}</t></is></c>`,
+          )
+          .join('')}</row>`,
+    )
+    .join('');
+
+  return (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+    `<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>` +
+    `<sheetData>${sheetRows}</sheetData><autoFilter ref="A1:E${rows.length}"/>` +
+    '</worksheet>'
+  );
+}
+
+function escapeXml(value: string): string {
+  return value.replace(/[&<>"']/g, (character) => {
+    const entities: Record<string, string> = {
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&apos;',
+    };
+    return entities[character];
+  });
+}
+
+function downloadFile(file: Blob, extension: string): void {
+  const url = URL.createObjectURL(file);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = getExportFilename(extension);
+  document.body.append(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function showExportError(error: unknown, format: string): void {
+  exportErrorMessage.value = `${format} export failed: ${
+    error instanceof Error ? error.message : 'An unexpected error occurred.'
+  }`;
+}
+
+function getExportFilename(extension: string): string {
+  return `attendance-${selectedPeriod.value}-${formatDateInput(new Date())}.${extension}`;
+}
+
 onMounted(() => void loadAttendance());
 </script>
 
 <style scoped>
 ion-content {
-  --background: #f5f8f6;
+  --background: #eef3fa;
+}
+
+ion-toolbar {
+  --background: #e5edfa;
+  --color: #14243a;
+  --border-color: #d3deef;
 }
 
 .dashboard {
-  --ink: #172321;
-  --muted: #75817e;
-  --line: #e7ece9;
-  --green: #18745c;
-  --green-soft: #e6f4ee;
+  --ink: #15243a;
+  --muted: #4f627a;
+  --line: #d7e0ed;
+  --blue: #005aff;
+  --blue-hover: #0049d8;
+  --blue-soft: #e8efff;
 
   width: min(1120px, 100%);
   margin: 0 auto;
   padding: 46px 28px 36px;
   color: var(--ink);
+  font-size: 0.94rem;
 }
 
 .page-heading,
@@ -351,7 +517,7 @@ ion-content {
 
 .eyebrow {
   margin: 0 0 10px;
-  color: var(--green);
+  color: var(--blue);
   font-size: 0.72rem;
   font-weight: 750;
   letter-spacing: 0.14em;
@@ -381,10 +547,10 @@ h1 {
   align-items: center;
   gap: 8px;
   padding: 0 16px;
-  border: 1px solid #d5e5dd;
+  border: 1px solid #b9ccef;
   border-radius: 10px;
-  background: #fff;
-  color: var(--green);
+  background: #f8faff;
+  color: var(--blue);
   cursor: pointer;
   font: inherit;
   font-size: 0.9rem;
@@ -394,6 +560,21 @@ h1 {
 .refresh-button:disabled {
   cursor: wait;
   opacity: 0.65;
+}
+
+.refresh-button:hover:not(:disabled) {
+  border-color: var(--blue);
+  background: var(--blue-soft);
+  color: var(--blue-hover);
+}
+
+.refresh-button:focus-visible,
+.analytics-filters input:focus-visible,
+.search-box input:focus-visible,
+.period-switch button:focus-visible,
+.export-actions button:focus-visible {
+  outline: 3px solid #005aff40;
+  outline-offset: 2px;
 }
 
 .refresh-button span {
@@ -421,7 +602,7 @@ h1 {
   padding: 0 10px;
   border: 1px solid var(--line);
   border-radius: 9px;
-  background: #fff;
+  background: #fbfcff;
   color: var(--ink);
   font: inherit;
 }
@@ -451,7 +632,8 @@ h1 {
   padding: 20px 22px;
   border: 1px solid var(--line);
   border-radius: 14px;
-  background: #fff;
+  background: #fbfcff;
+  box-shadow: 0 5px 16px #16345c0a;
 }
 
 .summary-card p {
@@ -482,7 +664,7 @@ h1 {
   overflow: hidden;
   border: 1px solid var(--line);
   border-radius: 14px;
-  background: #fff;
+  background: #fbfcff;
 }
 
 .analytics-card-heading {
@@ -540,7 +722,7 @@ h1 {
 .chart-bar {
   width: 58%;
   border-radius: 5px 5px 0 0;
-  background: var(--green);
+  background: linear-gradient(180deg, #4a87ff, var(--blue));
 }
 
 .chart-date {
@@ -562,7 +744,8 @@ h1 {
   overflow: hidden;
   border: 1px solid var(--line);
   border-radius: 14px;
-  background: #fff;
+  background: #fbfcff;
+  box-shadow: 0 8px 24px #16345c0a;
 }
 
 .panel-heading {
@@ -582,8 +765,10 @@ h2 {
 
 .filters {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
+  justify-content: flex-end;
 }
 
 .period-switch {
@@ -591,7 +776,7 @@ h2 {
   padding: 3px;
   border: 1px solid var(--line);
   border-radius: 9px;
-  background: #f7f9f8;
+  background: #edf2fa;
 }
 
 .period-switch button {
@@ -610,7 +795,7 @@ h2 {
 .period-switch button.selected {
   background: #fff;
   box-shadow: 0 1px 3px #16251f1a;
-  color: var(--ink);
+  color: var(--blue);
   font-weight: 650;
 }
 
@@ -620,15 +805,39 @@ h2 {
   padding: 0 12px;
   border: 1px solid var(--line);
   border-radius: 9px;
-  background: #fff;
+  background: #fbfcff;
   color: var(--ink);
   font: inherit;
   font-size: 0.82rem;
 }
 
-.search-box input:focus {
-  border-color: #83b9a2;
-  outline: 3px solid #18745c20;
+.export-actions {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.export-actions button {
+  min-height: 38px;
+  padding: 0 11px;
+  border: 1px solid #b9ccef;
+  border-radius: 8px;
+  background: #f3f7ff;
+  color: var(--blue);
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.export-actions button:hover:not(:disabled) {
+  border-color: var(--blue);
+  background: var(--blue-soft);
+  color: var(--blue-hover);
+}
+
+.export-actions button:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
 }
 
 .table-wrap {
@@ -645,11 +854,11 @@ table {
 th,
 td {
   padding: 15px 20px;
-  border-bottom: 1px solid #eef1ef;
+  border-bottom: 1px solid #e3e9f2;
 }
 
 th {
-  background: #fafbfa;
+  background: #edf2fa;
   color: var(--muted);
   font-size: 0.72rem;
   font-weight: 650;
@@ -684,8 +893,8 @@ tbody tr:last-child td {
 }
 
 .action-badge.in {
-  background: var(--green-soft);
-  color: #17684f;
+  background: var(--blue-soft);
+  color: #0045c7;
 }
 
 .action-badge.out {
@@ -718,8 +927,8 @@ tbody tr:last-child td {
   padding: 8px 12px;
   border: 0;
   border-radius: 8px;
-  background: var(--green-soft);
-  color: var(--green);
+  background: var(--blue-soft);
+  color: var(--blue);
   cursor: pointer;
   font: inherit;
   font-weight: 650;
@@ -728,8 +937,8 @@ tbody tr:last-child td {
 .loading-indicator {
   width: 22px;
   height: 22px;
-  border: 2px solid #dce8e2;
-  border-top-color: var(--green);
+  border: 2px solid #d6e1f1;
+  border-top-color: var(--blue);
   border-radius: 50%;
   animation: spin 0.8s linear infinite;
 }

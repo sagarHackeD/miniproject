@@ -8,7 +8,7 @@ import sqlite3
 from contextlib import closing
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from flask import Flask, jsonify, render_template, request, send_file
@@ -19,16 +19,25 @@ DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 MAX_DATE_RANGE_DAYS = 366
 MAX_RECORDS = 500
 TIME_PATTERN = re.compile(r"^\d{2}:\d{2}$")
+AttendanceRow = sqlite3.Row | Mapping[str, Any]
 
 
 def create_app(database_path: str | Path | None = None) -> Flask:
     app = Flask(__name__)
-    app.config["DATABASE_PATH"] = Path(
-        database_path or os.environ.get("ATTENDANCE_DATABASE", DEFAULT_DATABASE_PATH)
-    ).expanduser()
+    supabase_db_url = None if database_path is not None else os.environ.get("SUPABASE_DB_URL")
+    app.config["SUPABASE_DB_URL"] = (
+        supabase_db_url.strip() if supabase_db_url and supabase_db_url.strip() else None
+    )
+    app.config["DATABASE_PATH"] = (
+        None
+        if app.config["SUPABASE_DB_URL"]
+        else Path(
+            database_path or os.environ.get("ATTENDANCE_DATABASE", DEFAULT_DATABASE_PATH)
+        ).expanduser()
+    )
     app.config["MAX_CONTENT_LENGTH"] = 16 * 1024
 
-    initialize_database(app.config["DATABASE_PATH"])
+    initialize_database(app.config["DATABASE_PATH"], app.config["SUPABASE_DB_URL"])
 
     @app.get("/")
     @app.get("/dashboard")
@@ -72,25 +81,31 @@ def create_app(database_path: str | Path | None = None) -> Flask:
         except ValueError as error:
             return jsonify({"error": str(error)}), 400
 
-        with closing(connect_database(app.config["DATABASE_PATH"])) as connection, connection:
-            cursor = connection.execute(
-                """
-                INSERT INTO attendance (uid, staff_name, device_id, action, timestamp)
+        with closing(connect_app_database(app)) as connection, connection:
+            insert_sql = """
+                INSERT INTO attendance (uid, staff_name, device_id, action, "timestamp")
                 VALUES (?, ?, ?, ?, ?)
-                """,
+            """
+            if connection.is_postgres:
+                insert_sql += " RETURNING id"
+            cursor = connection.execute(
+                insert_sql,
                 (
                     values["uid"],
                     values["staff_name"],
                     values["device_id"],
                     values["action"],
-                    recorded_at.isoformat(),
+                    recorded_at if connection.is_postgres else recorded_at.isoformat(),
                 ),
+            )
+            record_id = (
+                cursor.fetchone()["id"] if connection.is_postgres else cursor.lastrowid
             )
 
         return (
             jsonify(
                 {
-                    "id": cursor.lastrowid,
+                    "id": record_id,
                     "uid": values["uid"],
                     "action": values["action"],
                     "timestamp": format_timestamp(recorded_at),
@@ -101,12 +116,13 @@ def create_app(database_path: str | Path | None = None) -> Flask:
 
     @app.get("/api/attendance")
     def list_attendance():
-        with closing(connect_database(app.config["DATABASE_PATH"])) as connection, connection:
+        with closing(connect_app_database(app)) as connection, connection:
             rows = connection.execute(
                 """
-                SELECT id, uid, staff_name, device_id, action, timestamp
+                SELECT id, uid, COALESCE(staff_name, uid) AS staff_name,
+                       device_id, action, "timestamp"
                 FROM attendance
-                ORDER BY timestamp DESC, id DESC
+                ORDER BY "timestamp" DESC, id DESC
                 LIMIT ?
                 """,
                 (MAX_RECORDS,),
@@ -144,15 +160,19 @@ def create_app(database_path: str | Path | None = None) -> Flask:
 
         range_start, range_end = date_range_utc(start_day, end_day, local_zone)
 
-        with closing(connect_database(app.config["DATABASE_PATH"])) as connection, connection:
+        with closing(connect_app_database(app)) as connection, connection:
             date_rows = connection.execute(
                 """
-                SELECT id, uid, staff_name, device_id, action, timestamp
+                SELECT id, uid, COALESCE(staff_name, uid) AS staff_name,
+                       device_id, action, "timestamp"
                 FROM attendance
-                WHERE timestamp >= ? AND timestamp < ?
-                ORDER BY timestamp, id
+                WHERE "timestamp" >= ? AND "timestamp" < ?
+                ORDER BY "timestamp", id
                 """,
-                (range_start.isoformat(), range_end.isoformat()),
+                (
+                    range_start if connection.is_postgres else range_start.isoformat(),
+                    range_end if connection.is_postgres else range_end.isoformat(),
+                ),
             ).fetchall()
             scoped_rows = [
                 row
@@ -170,9 +190,9 @@ def create_app(database_path: str | Path | None = None) -> Flask:
                     FROM attendance AS newer
                     WHERE newer.uid = current.uid
                       AND (
-                        newer.timestamp > current.timestamp
+                        newer."timestamp" > current."timestamp"
                         OR (
-                            newer.timestamp = current.timestamp
+                            newer."timestamp" = current."timestamp"
                             AND newer.id > current.id
                         )
                       )
@@ -181,9 +201,10 @@ def create_app(database_path: str | Path | None = None) -> Flask:
             ).fetchall()
             recent_rows = connection.execute(
                 """
-                SELECT id, uid, staff_name, device_id, action, timestamp
+                SELECT id, uid, COALESCE(staff_name, uid) AS staff_name,
+                       device_id, action, "timestamp"
                 FROM attendance
-                ORDER BY timestamp DESC, id DESC
+                ORDER BY "timestamp" DESC, id DESC
                 LIMIT ?
                 """,
                 (MAX_RECORDS,),
@@ -210,15 +231,19 @@ def create_app(database_path: str | Path | None = None) -> Flask:
         range_start, range_end = date_range_utc(
             filters["start_day"], filters["end_day"], filters["time_zone"]
         )
-        with closing(connect_database(app.config["DATABASE_PATH"])) as connection, connection:
+        with closing(connect_app_database(app)) as connection, connection:
             rows = connection.execute(
                 """
-                SELECT id, uid, staff_name, device_id, action, timestamp
+                SELECT id, uid, COALESCE(staff_name, uid) AS staff_name,
+                       device_id, action, "timestamp"
                 FROM attendance
-                WHERE timestamp >= ? AND timestamp < ?
-                ORDER BY timestamp DESC, id DESC
+                WHERE "timestamp" >= ? AND "timestamp" < ?
+                ORDER BY "timestamp" DESC, id DESC
                 """,
-                (range_start.isoformat(), range_end.isoformat()),
+                (
+                    range_start if connection.is_postgres else range_start.isoformat(),
+                    range_end if connection.is_postgres else range_end.isoformat(),
+                ),
             ).fetchall()
 
         records = [
@@ -252,15 +277,19 @@ def create_app(database_path: str | Path | None = None) -> Flask:
         range_start, range_end = date_range_utc(
             filters["start_day"], filters["end_day"], filters["time_zone"]
         )
-        with closing(connect_database(app.config["DATABASE_PATH"])) as connection, connection:
+        with closing(connect_app_database(app)) as connection, connection:
             rows = connection.execute(
                 """
-                SELECT id, uid, staff_name, device_id, action, timestamp
+                SELECT id, uid, COALESCE(staff_name, uid) AS staff_name,
+                       device_id, action, "timestamp"
                 FROM attendance
-                WHERE timestamp >= ? AND timestamp < ?
-                ORDER BY timestamp DESC, id DESC
+                WHERE "timestamp" >= ? AND "timestamp" < ?
+                ORDER BY "timestamp" DESC, id DESC
                 """,
-                (range_start.isoformat(), range_end.isoformat()),
+                (
+                    range_start if connection.is_postgres else range_start.isoformat(),
+                    range_end if connection.is_postgres else range_end.isoformat(),
+                ),
             ).fetchall()
         records = [
             serialize_record(row)
@@ -351,35 +380,97 @@ def create_app(database_path: str | Path | None = None) -> Flask:
     return app
 
 
-def initialize_database(database_path: Path) -> None:
-    database_path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(connect_database(database_path)) as connection, connection:
+def initialize_database(database_path: Path | None, database_url: str | None = None) -> None:
+    if database_url is None:
+        if database_path is None:
+            raise ValueError("A local database path is required when Supabase is not configured.")
+        database_path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(connect_database(database_path, database_url)) as connection, connection:
+        timestamp_type = "TIMESTAMPTZ" if connection.is_postgres else "TEXT"
+        id_column = "BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY"
+        if not connection.is_postgres:
+            id_column = "INTEGER PRIMARY KEY AUTOINCREMENT"
         connection.execute(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS attendance (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {id_column},
                 uid TEXT NOT NULL,
                 staff_name TEXT NOT NULL,
                 device_id TEXT NOT NULL,
                 action TEXT NOT NULL CHECK (action IN ('IN', 'OUT')),
-                timestamp TEXT NOT NULL
+                "timestamp" {timestamp_type} NOT NULL
             )
             """
         )
         connection.execute(
             "CREATE INDEX IF NOT EXISTS attendance_timestamp_id_idx "
-            "ON attendance (timestamp DESC, id DESC)"
+            'ON attendance ("timestamp" DESC, id DESC)'
         )
         connection.execute(
             "CREATE INDEX IF NOT EXISTS attendance_uid_timestamp_id_idx "
-            "ON attendance (uid, timestamp DESC, id DESC)"
+            'ON attendance (uid, "timestamp" DESC, id DESC)'
         )
 
 
-def connect_database(database_path: Path) -> sqlite3.Connection:
+class DatabaseConnection:
+    def __init__(self, connection: Any, is_postgres: bool):
+        self._connection = connection
+        self.is_postgres = is_postgres
+
+    def execute(self, query: str, parameters: tuple[Any, ...] = ()) -> Any:
+        if self.is_postgres:
+            query = query.replace("?", "%s")
+        return self._connection.execute(query, parameters)
+
+    def __enter__(self) -> DatabaseConnection:
+        self._connection.__enter__()
+        return self
+
+    def __exit__(self, exception_type: Any, exception: Any, traceback: Any) -> Any:
+        return self._connection.__exit__(exception_type, exception, traceback)
+
+    def close(self) -> None:
+        self._connection.close()
+
+
+def connect_app_database(app: Flask) -> DatabaseConnection:
+    return connect_database(
+        app.config["DATABASE_PATH"],
+        app.config["SUPABASE_DB_URL"],
+    )
+
+
+def connect_database(
+    database_path: Path | None, database_url: str | None = None
+) -> DatabaseConnection:
+    if database_url:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        def attendance_row_factory(cursor: Any) -> Any:
+            make_row = dict_row(cursor)
+
+            def make_attendance_row(values: Any) -> dict[str, Any]:
+                row = make_row(values)
+                timestamp_value = row.get("timestamp")
+                if isinstance(timestamp_value, datetime):
+                    row["timestamp"] = timestamp_value.isoformat()
+                return row
+
+            return make_attendance_row
+
+        connection = psycopg.connect(
+            database_url,
+            row_factory=attendance_row_factory,
+            prepare_threshold=None,
+        )
+        return DatabaseConnection(connection, is_postgres=True)
+
+    if database_path is None:
+        raise ValueError("A local database path is required when Supabase is not configured.")
     connection = sqlite3.connect(database_path, timeout=10)
     connection.row_factory = sqlite3.Row
-    return connection
+    return DatabaseConnection(connection, is_postgres=False)
 
 
 def read_json_object() -> dict[str, Any] | None:
@@ -478,7 +569,7 @@ def read_record_filters(values: Any) -> dict[str, Any]:
     }
 
 
-def record_matches_search(row: sqlite3.Row, search: str) -> bool:
+def record_matches_search(row: AttendanceRow, search: str) -> bool:
     if not search:
         return True
     search = search.casefold()
@@ -495,7 +586,7 @@ def format_timestamp(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def serialize_record(row: sqlite3.Row) -> dict[str, Any]:
+def serialize_record(row: AttendanceRow) -> dict[str, Any]:
     return {
         "id": row["id"],
         "uid": row["uid"],
@@ -507,9 +598,9 @@ def serialize_record(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def build_dashboard(
-    scoped_rows: list[sqlite3.Row],
-    latest_actions: list[sqlite3.Row],
-    recent_rows: list[sqlite3.Row],
+    scoped_rows: list[AttendanceRow],
+    latest_actions: list[AttendanceRow],
+    recent_rows: list[AttendanceRow],
     start_day: date,
     end_day: date,
     local_zone: ZoneInfo,
