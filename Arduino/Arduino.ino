@@ -136,6 +136,9 @@ button.remove{background:#a83232}li{margin:10px 0;word-break:break-word}
 <button type="submit">Save storage settings</button></form>
 <p id="backend-message" class="muted" aria-live="polite"></p>
 <p class="muted">For local mode, run Flask on the same Wi-Fi network and enter its full HTTP URL using the computer's LAN IP, not localhost.</p>
+<p id="pending-count" class="muted">Attendance waiting to sync: —</p>
+<button id="clear-pending" class="remove" type="button" disabled>Clear pending uploads</button>
+<p id="pending-message" class="muted" aria-live="polite"></p>
 <form method="post" action="/save">
 <label>Wi-Fi network name (SSID)
 <input name="ssid" maxlength="32" required autocomplete="off"></label>
@@ -154,6 +157,10 @@ const device=document.getElementById('device');
 const backendSelect=document.querySelector('select[name="backend"]');
 const localUrlInput=document.querySelector('input[name="local_url"]');
 const backendMessage=document.getElementById('backend-message');
+const pendingCount=document.getElementById('pending-count');
+const clearPendingButton=document.getElementById('clear-pending');
+const pendingMessage=document.getElementById('pending-message');
+let pendingUploadCount=0;
 function updateLocalUrlState(){localUrlInput.required=backendSelect.value==='local';}
 backendSelect.onchange=updateLocalUrlState;
 updateLocalUrlState();
@@ -196,8 +203,10 @@ async function refreshStatus(){
   if(!response.ok)throw new Error('Could not load device status.');
   const data=await response.json();
   device.textContent='Wi-Fi: '+data.wifi+' | Staff: '+data.staff+
-    ' | Attendance waiting to sync: '+data.pending+
     ' | Storage: '+data.backend+' | Address: http://'+data.host+'.local';
+  pendingUploadCount=data.pending;
+  pendingCount.textContent='Attendance waiting to sync: '+pendingUploadCount;
+  clearPendingButton.disabled=pendingUploadCount===0;
   if(!backendSelect.dataset.loaded){
     backendSelect.value=data.backend;
     localUrlInput.value=data.local_url;
@@ -217,6 +226,28 @@ document.getElementById('backend-form').onsubmit=async(event)=>{
   if(!response.ok)throw new Error(data.message);
   backendSelect.dataset.loaded='';
   await refreshStatus();
+};
+clearPendingButton.onclick=async()=>{
+  const count=pendingUploadCount;
+  if(count===0)return;
+  if(!confirm('Permanently discard '+count+' pending attendance upload'+(count===1?'':'s')+'? This cannot be undone.'))return;
+  clearPendingButton.disabled=true;
+  try{
+    const response=await fetch('/api/queue/clear',{method:'POST',
+      headers:{'Content-Type':'application/x-www-form-urlencoded'},
+      body:new URLSearchParams({count:String(count)})});
+    const data=await response.json();
+    if(!response.ok){
+      if(response.status===409)await refreshStatus();
+      throw new Error(data.message||'Could not clear pending uploads.');
+    }
+    pendingMessage.textContent=data.message;
+    pendingUploadCount=0;
+    pendingCount.textContent='Attendance waiting to sync: 0';
+  }catch(error){
+    pendingMessage.textContent=error instanceof Error?error.message:String(error);
+    clearPendingButton.disabled=pendingUploadCount===0;
+  }
 };
 document.getElementById('enroll').onsubmit=async(event)=>{
   event.preventDefault();
@@ -900,6 +931,22 @@ uint16_t pendingQueueCount() {
   return count;
 }
 
+bool clearPendingAttendanceQueue() {
+  if (!LittleFS.exists(QUEUE_PATH)) {
+    return true;
+  }
+
+  File tempFile = LittleFS.open(QUEUE_TEMP_PATH, "w");
+  if (!tempFile) {
+    Serial.println(F("Could not open temporary attendance queue for clearing."));
+    return false;
+  }
+  tempFile.flush();
+  tempFile.close();
+
+  return replaceFile(QUEUE_PATH, QUEUE_TEMP_PATH, QUEUE_BACKUP_PATH);
+}
+
 bool parseAttendanceEvent(const String& line, String& uid, String& action,
                           time_t& eventTime, String& staffName,
                           AttendanceBackend& backend) {
@@ -1308,6 +1355,34 @@ void setupWebServer() {
     const String response =
       String(F("{\"wifi\":\"")) + wifiState + F("\",\"ssid\":\"") + jsonEscape(wifiSsid) + F("\",\"staff\":") + String(staffRecordCount) + F(",\"pending\":") + String(pendingQueueCount()) + F(",\"host\":\"") + jsonEscape(mdnsHostname) + F("\",\"backend\":\"") + backend + F("\",\"local_url\":\"") + jsonEscape(localAttendanceUrl) + F("\"}");
     webServer.send(200, "application/json", response);
+  });
+
+  webServer.on("/api/queue/clear", HTTP_POST, []() {
+    if (!authenticateAdmin()) {
+      return;
+    }
+    if (!webServer.hasArg("count")) {
+      sendApiError(400, "The pending upload count is required.");
+      return;
+    }
+    const String expectedCountValue = webServer.arg("count");
+    const long expectedCount = expectedCountValue.toInt();
+    if (expectedCount < 0 || expectedCount > 65535 ||
+        String(expectedCount) != expectedCountValue) {
+      sendApiError(400, "The pending upload count is invalid.");
+      return;
+    }
+    if (pendingQueueCount() != static_cast<uint16_t>(expectedCount)) {
+      sendApiError(409, "Pending upload count changed. Review the updated count and try again.");
+      return;
+    }
+    if (!clearPendingAttendanceQueue()) {
+      sendApiError(500, "Could not clear pending attendance uploads.");
+      return;
+    }
+    setDashboardMessage("Uploads cleared", "Pending attendance discarded");
+    webServer.send(200, "application/json",
+                   "{\"message\":\"Pending attendance uploads cleared.\"}");
   });
 
   webServer.on("/api/config/backend", HTTP_POST, []() {

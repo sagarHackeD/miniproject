@@ -652,7 +652,7 @@
         "uuid": "c212998c-9ef3-4763-b506-10351702cd40"
       }
     ],
-    "used_designators": "U3-4,DS1-2,#SYM1-2",
+    "used_designators": "D3-4,BT2,#PWR2,#PWR15-26,BZ2,R4-6,X2,SW2,SW4,U2,U4,J3-4,Q2",
     "variants": []
   },
   "sheets": [
